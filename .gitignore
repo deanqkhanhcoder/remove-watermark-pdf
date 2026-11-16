@@ -1,0 +1,22 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches & temporary files
+.ruff_cache/
+.token-optimizer/
+.__pdf__*
+.__tmp__*
+tmp/
+*.bak
+*.npy
+
+# Personal / ignored directories
+dont read this/
+drive-download-*/
+~$*
+*.docx
+
+# User PDF files
+*.pdf
