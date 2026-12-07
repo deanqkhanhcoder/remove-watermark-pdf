@@ -465,6 +465,146 @@ def remove_text_watermark_commands(
     return removed
 
 
+def _find_quickpdf_original_xobject(page: Any) -> tuple[str, str] | None:
+    """Tìm ảnh gốc sạch bị QuickPDF bỏ quên trong /Resources/XObject khi rasterize."""
+    instructions = list(pikepdf.parse_content_stream(page))
+    do_names: list[str] = []
+    for instruction in instructions:
+        if not isinstance(instruction, pikepdf.ContentStreamInstruction):
+            continue
+        operator = str(instruction.operator)
+        if operator in {"Tj", "TJ", "'", '"'}:
+            return None
+        if operator == "Do" and instruction.operands:
+            do_names.append(str(instruction.operands[0]))
+    if len(do_names) != 1 or not do_names[0].startswith("/QuickPDFIm"):
+        return None
+    drawn_name = do_names[0]
+    resources = page.get("/Resources")
+    if not isinstance(resources, pikepdf.Dictionary):
+        return None
+    xobjects = resources.get("/XObject")
+    if not isinstance(xobjects, pikepdf.Dictionary) or drawn_name not in xobjects:
+        return None
+    drawn_obj = xobjects[drawn_name]
+    if not isinstance(drawn_obj, pikepdf.Stream):
+        return None
+    drawn_w = int(drawn_obj.get("/Width", 0))
+    drawn_h = int(drawn_obj.get("/Height", 0))
+    if drawn_w <= 0 or drawn_h <= 0:
+        return None
+    target_ratio = drawn_w / drawn_h
+
+    candidates: list[str] = []
+    for key, obj in xobjects.items():
+        name = str(key)
+        if name == drawn_name or name.startswith("/QuickPDFIm"):
+            continue
+        if not isinstance(obj, pikepdf.Stream):
+            continue
+        if obj.get("/Subtype") != pikepdf.Name("/Image"):
+            continue
+        width = int(obj.get("/Width", 0))
+        height = int(obj.get("/Height", 0))
+        if width < 500 or height < 500:
+            continue
+        if abs((width / height) - target_ratio) / target_ratio <= 0.05:
+            candidates.append(name)
+    return (drawn_name, candidates[0]) if len(candidates) == 1 else None
+
+
+def find_recoverable_quickpdf_pages(source: Path) -> list[int]:
+    """Trả về danh sách chỉ số trang (0-based) có ảnh gốc sạch ẩn dưới lớp QuickPDFIm."""
+    indexes: list[int] = []
+    with pikepdf.open(source) as pdf:
+        for index, page in enumerate(pdf.pages):
+            if _find_quickpdf_original_xobject(page) is not None:
+                indexes.append(index)
+    return indexes
+
+
+def _remove_watermark_annotations(page: Any, threshold: float) -> int:
+    """Xóa các /Link annotation trỏ tới URL watermark."""
+    if "/Annots" not in page:
+        return 0
+    annots = page["/Annots"]
+    if not isinstance(annots, pikepdf.Array):
+        return 0
+    kept = []
+    removed = 0
+    for annot in annots:
+        if (
+            isinstance(annot, pikepdf.Dictionary)
+            and annot.get("/Subtype") == pikepdf.Name("/Link")
+            and isinstance(annot.get("/A"), pikepdf.Dictionary)
+            and "/URI" in annot["/A"]
+            and is_watermark_text(str(annot["/A"]["/URI"]), threshold)
+        ):
+            removed += 1
+            continue
+        kept.append(annot)
+    if removed:
+        if kept:
+            page["/Annots"] = pikepdf.Array(kept)
+        else:
+            del page["/Annots"]
+    return removed
+
+
+def _remove_watermark_metadata(pdf: Any, threshold: float) -> int:
+    """Xóa metadata (Author/Subject/Keywords/Title) chứa watermark."""
+    removed = 0
+    for key in ("/Author", "/Subject", "/Keywords", "/Title"):
+        if key in pdf.docinfo and is_watermark_text(str(pdf.docinfo[key]), threshold):
+            del pdf.docinfo[key]
+            removed += 1
+    return removed
+
+
+def recover_quickpdf_original_images(
+    source: Path, destination: Path, threshold: float
+) -> tuple[int, int]:
+    """Khôi phục ảnh gốc chưa đóng dấu từ /Resources/XObject, xóa ảnh QuickPDFIm và link watermark."""
+    with pikepdf.open(source) as pdf:
+        recovered_pages = 0
+        removed_links = 0
+        for page in pdf.pages:
+            found = _find_quickpdf_original_xobject(page)
+            if found is None:
+                continue
+            drawn_name, original_name = found
+            instructions = list(pikepdf.parse_content_stream(page))
+            for idx, instruction in enumerate(instructions):
+                if (
+                    isinstance(instruction, pikepdf.ContentStreamInstruction)
+                    and str(instruction.operator) == "Do"
+                    and instruction.operands
+                    and str(instruction.operands[0]) == drawn_name
+                ):
+                    instructions[idx] = pikepdf.ContentStreamInstruction(
+                        [pikepdf.Name(original_name)], instruction.operator
+                    )
+            page.Contents = pdf.make_stream(
+                pikepdf.unparse_content_stream(instructions)
+            )
+            resources = page["/Resources"]
+            del resources["/XObject"][drawn_name]
+            fonts = resources.get("/Font")
+            if isinstance(fonts, pikepdf.Dictionary):
+                for font_name in [
+                    str(k) for k in fonts.keys() if str(k).startswith("/QuickPDFF")
+                ]:
+                    del fonts[font_name]
+                if not len(fonts):
+                    del resources["/Font"]
+            removed_links += _remove_watermark_annotations(page, threshold)
+            recovered_pages += 1
+        if recovered_pages:
+            _remove_watermark_metadata(pdf, threshold)
+            pdf.save(destination, compress_streams=True)
+    return recovered_pages, removed_links
+
+
 def _character_key(char: Character) -> tuple[str, float, float, float, float]:
     return (char.text, *(round(value, 3) for value in char.bbox))
 
@@ -1417,7 +1557,21 @@ def process_pdf(original: Path, config: Config) -> FileResult:
                 expected_inventory = _character_inventory(document)
             matched_pages = {m.page_number - 1 for m in matches}
             raw_scan_indexes = scan_page_indexes(document)
-            scan_indexes = [idx for idx in raw_scan_indexes if idx not in matched_pages]
+            recoverable_pages = (
+                find_recoverable_quickpdf_pages(unlocked)
+                if raw_scan_indexes and config.remove_image_watermarks
+                else []
+            )
+            if recoverable_pages:
+                print(
+                    f"  [RECOVER] Phát hiện {len(recoverable_pages)} trang có ảnh gốc sạch ẩn (không cần OCR)"
+                )
+            recoverable_set = set(recoverable_pages)
+            scan_indexes = [
+                idx
+                for idx in raw_scan_indexes
+                if idx not in matched_pages and idx not in recoverable_set
+            ]
             all_scan = bool(scan_indexes) and len(scan_indexes) == expected_pages
             needs_ocr = (
                 not matches
@@ -1430,7 +1584,10 @@ def process_pdf(original: Path, config: Config) -> FileResult:
                 )
 
             needs_write = (
-                restricted or (matches and config.remove_text_watermarks) or needs_ocr
+                restricted
+                or (matches and config.remove_text_watermarks)
+                or bool(recoverable_pages)
+                or needs_ocr
             )
             if config.dry_run:
                 print("  DRY RUN: No changes written.")
@@ -1450,6 +1607,19 @@ def process_pdf(original: Path, config: Config) -> FileResult:
         else:
             removed = 0
             shutil.copy2(unlocked, cleaned)
+
+        if recoverable_pages:
+            recovered_pdf = scratch / "recovered.pdf"
+            recovered_count, removed_links = recover_quickpdf_original_images(
+                cleaned, recovered_pdf, config.fuzzy_threshold
+            )
+            if recovered_count:
+                cleaned = recovered_pdf
+                removed += recovered_count
+                link_note = f", xóa {removed_links} link watermark" if removed_links else ""
+                print(
+                    f"  [RECOVER] Đã khôi phục {recovered_count} trang ảnh gốc sạch{link_note}"
+                )
 
         validate_pdf(
             cleaned,

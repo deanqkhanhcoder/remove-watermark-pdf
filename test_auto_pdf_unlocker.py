@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pikepdf
 import pymupdf
 import numpy as np
 from PIL import Image, ImageDraw
@@ -187,6 +188,115 @@ class ScanWatermarkTests(unittest.TestCase):
             with pymupdf.open(source) as doc:
                 self.assertEqual(doc.page_count, 1)
                 self.assertEqual(tool.find_watermark_spans(doc, 90, report_pages=False), [])
+
+    def test_quickpdf_original_image_recovery_skips_ocr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "quickpdf.pdf"
+            with pikepdf.new() as pdf:
+                page = pdf.add_blank_page(page_size=(600, 800))
+                wm_stream = pikepdf.Stream(pdf, bytes([128] * (600 * 800 * 3)))
+                wm_stream["/Type"] = pikepdf.Name("/XObject")
+                wm_stream["/Subtype"] = pikepdf.Name("/Image")
+                wm_stream["/Width"] = 600
+                wm_stream["/Height"] = 800
+                wm_stream["/ColorSpace"] = pikepdf.Name("/DeviceRGB")
+                wm_stream["/BitsPerComponent"] = 8
+
+                clean_stream = pikepdf.Stream(pdf, bytes([255] * (600 * 800 * 3)))
+                clean_stream["/Type"] = pikepdf.Name("/XObject")
+                clean_stream["/Subtype"] = pikepdf.Name("/Image")
+                clean_stream["/Width"] = 600
+                clean_stream["/Height"] = 800
+                clean_stream["/ColorSpace"] = pikepdf.Name("/DeviceRGB")
+                clean_stream["/BitsPerComponent"] = 8
+
+                page["/Resources"] = pikepdf.Dictionary(
+                    XObject=pikepdf.Dictionary(
+                        {
+                            "/QuickPDFIm1234": wm_stream,
+                            "/orig-clean-img": clean_stream,
+                        }
+                    ),
+                    Font=pikepdf.Dictionary(
+                        {"/QuickPDFFabcd": pikepdf.Dictionary(Type=pikepdf.Name("/Font"))}
+                    ),
+                )
+                page.Contents = pdf.make_stream(
+                    b"q\n600 0 0 800 0 0 cm\n/QuickPDFIm1234 Do\nQ\n"
+                )
+                page["/Annots"] = pikepdf.Array(
+                    [
+                        pikepdf.Dictionary(
+                            Subtype=pikepdf.Name("/Link"),
+                            Rect=pikepdf.Array([0, 0, 100, 20]),
+                            A=pikepdf.Dictionary(
+                                S=pikepdf.Name("/URI"),
+                                URI=pikepdf.String("https://TaiLieuOnThi.Net"),
+                            ),
+                        ),
+                        pikepdf.Dictionary(
+                            Subtype=pikepdf.Name("/Link"),
+                            Rect=pikepdf.Array([0, 30, 100, 50]),
+                            A=pikepdf.Dictionary(
+                                S=pikepdf.Name("/URI"),
+                                URI=pikepdf.String("https://example.com"),
+                            ),
+                        ),
+                    ]
+                )
+                pdf.docinfo["/Author"] = "https://tailieuonthi.net"
+                pdf.save(source)
+
+            with patch.object(
+                tool,
+                "process_scan_pdf",
+                side_effect=AssertionError("Không được gọi OCR khi có ảnh gốc sạch"),
+            ):
+                result = tool.process_pdf(source, tool.Config(create_backup=False))
+
+            self.assertEqual(result.status, "success")
+            self.assertEqual(result.ocr_pages, 0)
+            self.assertEqual(result.watermarks_removed, 1)
+            with pikepdf.open(source) as pdf:
+                page = pdf.pages[0]
+                xobjs = page["/Resources"]["/XObject"]
+                self.assertNotIn("/QuickPDFIm1234", xobjs)
+                self.assertIn("/orig-clean-img", xobjs)
+                self.assertNotIn("/Font", page["/Resources"])
+                self.assertEqual(len(page["/Annots"]), 1)
+                self.assertEqual(str(page["/Annots"][0]["/A"]["/URI"]), "https://example.com")
+                self.assertNotIn("/Author", pdf.docinfo)
+
+    def test_quickpdf_recovery_ignores_small_or_non_matching_xobjects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "quickpdf_no_orig.pdf"
+            with pikepdf.new() as pdf:
+                page = pdf.add_blank_page(page_size=(600, 800))
+                wm_stream = pikepdf.Stream(pdf, bytes([128] * (600 * 800 * 3)))
+                wm_stream["/Subtype"] = pikepdf.Name("/Image")
+                wm_stream["/Width"] = 600
+                wm_stream["/Height"] = 800
+                wm_stream["/ColorSpace"] = pikepdf.Name("/DeviceRGB")
+                wm_stream["/BitsPerComponent"] = 8
+
+                banner = pikepdf.Stream(pdf, bytes([255] * (600 * 30 * 3)))
+                banner["/Subtype"] = pikepdf.Name("/Image")
+                banner["/Width"] = 600
+                banner["/Height"] = 30
+                banner["/ColorSpace"] = pikepdf.Name("/DeviceRGB")
+                banner["/BitsPerComponent"] = 8
+
+                page["/Resources"] = pikepdf.Dictionary(
+                    XObject=pikepdf.Dictionary(
+                        {"/QuickPDFIm1234": wm_stream, "/Image5": banner}
+                    )
+                )
+                page.Contents = pdf.make_stream(
+                    b"q\n600 0 0 800 0 0 cm\n/QuickPDFIm1234 Do\nQ\n"
+                )
+                pdf.save(source)
+
+            self.assertEqual(tool.find_recoverable_quickpdf_pages(source), [])
 
     def test_scan_config_validation(self):
         for kwargs in (
