@@ -433,18 +433,119 @@ def _blank_watermark_text_objects(instructions: list[Any], threshold: float) -> 
     return removed
 
 
+def _strip_quickpdf_watermark_blocks(
+    instructions: list[Any], threshold: float
+) -> tuple[list[Any], int]:
+    """Xóa trọn khối q..Q do QuickPDF chèn (gồm nền trắng mờ + text watermark/rỗng)."""
+    stack: list[int] = []
+    keep = [True] * len(instructions)
+    removed = 0
+    for index, instruction in enumerate(instructions):
+        if not isinstance(instruction, pikepdf.ContentStreamInstruction):
+            continue
+        operator = str(instruction.operator)
+        if operator == "q":
+            stack.append(index)
+        elif operator == "Q" and stack:
+            start = stack.pop()
+            has_quickpdf = False
+            has_do = False
+            shown: list[str] = []
+            for j in range(start, index + 1):
+                item = instructions[j]
+                if not isinstance(item, pikepdf.ContentStreamInstruction):
+                    continue
+                op = str(item.operator)
+                if op == "Do":
+                    has_do = True
+                    break
+                if op in {"gs", "Tf"} and item.operands:
+                    name = str(item.operands[0])
+                    if name.startswith("/QuickPDFGS") or name.startswith("/QuickPDFF"):
+                        has_quickpdf = True
+                elif op in {"Tj", "TJ", "'", '"'}:
+                    shown.append(_shown_text(item))
+            if not has_quickpdf or has_do:
+                continue
+            combined = "".join(shown)
+            if not combined.strip() or _watermark_only_count(combined, threshold) > 0:
+                if any(keep[start : index + 1]):
+                    for j in range(start, index + 1):
+                        keep[j] = False
+                    removed += 1
+    if not removed:
+        return instructions, 0
+    return [ins for ins, flag in zip(instructions, keep) if flag], removed
+
+
+def _cleanup_quickpdf_resources(page: Any) -> None:
+    """Dọn ExtGState/Font của QuickPDF khi không còn dùng trong content stream."""
+    resources = page.get("/Resources")
+    if not isinstance(resources, pikepdf.Dictionary):
+        return
+    raw_stream = b""
+    contents = page.get("/Contents")
+    if isinstance(contents, pikepdf.Stream):
+        raw_stream = contents.read_bytes()
+    elif isinstance(contents, pikepdf.Array):
+        raw_stream = b"".join(
+            s.read_bytes() for s in contents if isinstance(s, pikepdf.Stream)
+        )
+    for res_key, prefix in (("/ExtGState", "/QuickPDFGS"), ("/Font", "/QuickPDFF")):
+        table = resources.get(res_key)
+        if not isinstance(table, pikepdf.Dictionary):
+            continue
+        for key in [str(k) for k in table.keys() if str(k).startswith(prefix)]:
+            if key.encode("latin1") not in raw_stream:
+                del table[key]
+        if not len(table):
+            del resources[res_key]
+
+
+def strip_quickpdf_watermark_overlays(
+    source: Path, destination: Path, threshold: float
+) -> tuple[int, int, int]:
+    """Xóa các khối overlay QuickPDF (ô trắng mờ), link watermark và metadata."""
+    with pikepdf.open(source) as pdf:
+        blocks_removed = 0
+        links_removed = 0
+        for page in pdf.pages:
+            instructions = list(pikepdf.parse_content_stream(page))
+            cleaned_instrs, count = _strip_quickpdf_watermark_blocks(
+                instructions, threshold
+            )
+            if count:
+                page.Contents = pdf.make_stream(
+                    pikepdf.unparse_content_stream(cleaned_instrs)
+                )
+                _cleanup_quickpdf_resources(page)
+                blocks_removed += count
+            links_removed += _remove_watermark_annotations(page, threshold)
+        meta_removed = _remove_watermark_metadata(pdf, threshold)
+        if blocks_removed or links_removed or meta_removed:
+            pdf.save(destination, compress_streams=True)
+    return blocks_removed, links_removed, meta_removed
+
+
 def remove_text_watermark_commands(
     source: Path, destination: Path, threshold: float
 ) -> int:
-    """Xóa đúng text-show command; không redaction vùng nên không mất chữ bên dưới."""
+    """Xóa đúng text-show command và khối overlay QuickPDF; không mất chữ bên dưới."""
     with pikepdf.open(source) as pdf:
         removed = 0
         for page in pdf.pages:
             instructions = list(pikepdf.parse_content_stream(page))
+            instructions, qpdf_removed = _strip_quickpdf_watermark_blocks(
+                instructions, threshold
+            )
+            removed += qpdf_removed
             removed += _blank_watermark_text_objects(instructions, threshold)
             page.Contents = pdf.make_stream(
                 pikepdf.unparse_content_stream(instructions)
             )
+            if qpdf_removed:
+                _cleanup_quickpdf_resources(page)
+            _remove_watermark_annotations(page, threshold)
 
         for obj in pdf.objects:
             if not isinstance(obj, pikepdf.Stream):
@@ -461,6 +562,7 @@ def remove_text_watermark_commands(
             raise ValueError(
                 "Tìm thấy watermark nhưng không ánh xạ được text-show command an toàn"
             )
+        _remove_watermark_metadata(pdf, threshold)
         pdf.save(destination, compress_streams=True)
     return removed
 
@@ -653,6 +755,19 @@ def scan_page_indexes(document: Any) -> list[int]:
             if line.strip()
         )
         if text:
+            continue
+        # Fast-path: trang scan cỡ lớn (VD JPXDecode) tránh giải mã toàn bộ qua get_image_info().
+        page_ratio = page.rect.width / max(page.rect.height, 1.0)
+        fast_matched = False
+        for img in page.get_images(full=True):
+            width, height = img[2], img[3]
+            if width >= 1000 and height >= 1000:
+                img_ratio = width / max(height, 1.0)
+                if abs(img_ratio - page_ratio) / max(page_ratio, 1e-6) <= 0.12:
+                    fast_matched = True
+                    break
+        if fast_matched:
+            indexes.append(index)
             continue
         rects = [
             pymupdf.Rect(info["bbox"]) & page.rect for info in page.get_image_info()
@@ -1275,6 +1390,227 @@ def _verify_scan_page(job: tuple[Any, ...]) -> tuple[int, list[dict[str, Any]]]:
     ]
 
 
+def _discover_repeating_image_watermarks(
+    source: Path, scan_indexes: list[int], config: Config
+) -> list[dict[str, Any]]:
+    """Tự động phát hiện các watermark ảnh lặp lại trên nhiều trang và xác thực bằng OCR."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    if len(scan_indexes) < 3 or not config.remove_image_watermarks:
+        return []
+
+    sample_count = min(12, len(scan_indexes))
+    sample_positions = sorted(
+        {
+            scan_indexes[int(round(i * (len(scan_indexes) - 1) / (sample_count - 1)))]
+            for i in range(sample_count)
+        }
+    )
+    template_dpi = min(config.ocr_dpi, 200)
+    imgs: list[Any] = []
+    tw = th = 0
+    with pymupdf.open(source) as document:
+        for idx in sample_positions:
+            pix = document[idx].get_pixmap(
+                dpi=template_dpi,
+                colorspace=pymupdf.csRGB,
+                alpha=False,
+                annots=False,
+            )
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                pix.height, pix.width, 3
+            )
+            if not tw:
+                th, tw = arr.shape[:2]
+            elif arr.shape[:2] != (th, tw):
+                arr = cv2.resize(arr, (tw, th), interpolation=cv2.INTER_AREA)
+            imgs.append(arr)
+
+    max_gray = np.stack(imgs, axis=0).max(axis=0).mean(axis=2)
+    wm_raw = max_gray < 247
+    if not wm_raw.any():
+        return []
+
+    kernel_size = max(15, round(template_dpi * 0.175) | 1)
+    dilated = cv2.dilate(
+        wm_raw.astype(np.uint8), np.ones((kernel_size, kernel_size), np.uint8)
+    )
+    count, _labels, stats, _ = cv2.connectedComponentsWithStats(dilated)
+    threshold = max(config.fuzzy_threshold, config.ocr_confidence)
+    templates: list[dict[str, Any]] = []
+    for comp in range(1, count):
+        x, y, w, h, area = stats[comp]
+        if area < 400 or w < 40 or h < 10:
+            continue
+        pad_ocr = max(16, round(template_dpi * 0.12))
+        ox0, oy0 = max(0, x - pad_ocr), max(0, y - pad_ocr)
+        ox1, oy1 = min(tw, x + w + pad_ocr), min(th, y + h + pad_ocr)
+        crop_gray = max_gray[oy0:oy1, ox0:ox1]
+        enhanced = np.clip((crop_gray - 160.0) * 255.0 / 88.0, 0, 255).astype(np.uint8)
+        matched: dict[str, Any] | None = None
+        for angle in (0, -45, -50, 45, 50):
+            ch, cw = enhanced.shape[:2]
+            if angle == 0:
+                rotated = enhanced
+            else:
+                mat = cv2.getRotationMatrix2D((cw / 2, ch / 2), angle, 1.0)
+                corners = cv2.transform(
+                    np.array([[[0.0, 0.0], [cw, 0.0], [cw, ch], [0.0, ch]]]), mat
+                )[0]
+                low, high = corners.min(axis=0), corners.max(axis=0)
+                mat[:, 2] -= low
+                rotated = cv2.warpAffine(
+                    enhanced,
+                    mat,
+                    tuple(np.ceil(high - low).astype(int)),
+                    borderValue=255,
+                )
+            words = _detect_words(
+                Image.fromarray(rotated), replace(config, ocr_dpi=template_dpi)
+            )
+            found = _ocr_line_matches(words, threshold)
+            if found:
+                matched = found[0]
+                break
+        if matched is None:
+            continue
+
+        region = (
+            "header"
+            if (y + h) <= th * config.margin_fraction
+            else "footer"
+            if y >= th * (1 - config.margin_fraction)
+            else "body"
+        )
+        if config.ocr_regions == "header-footer" and region == "body":
+            continue
+
+        pad_patch = max(8, round(template_dpi * 0.06))
+        px0, py0 = max(0, x - pad_patch), max(0, y - pad_patch)
+        px1, py1 = min(tw, x + w + pad_patch), min(th, y + h + pad_patch)
+        templates.append(
+            {
+                "norm_rect": (px0 / tw, py0 / th, px1 / tw, py1 / th),
+                "stroke_mask": wm_raw[py0:py1, px0:px1].astype(np.uint8),
+                "region": region,
+                "text": matched["text"],
+                "pattern": matched["pattern"],
+                "score": matched["score"],
+            }
+        )
+    return templates
+
+
+def _inpaint_scan_page_job(
+    job: tuple[Path, int, int, list[dict[str, Any]]]
+) -> tuple[int, list[tuple[tuple[float, float, float, float], bytes, bytes]]]:
+    """Render trang 1 lần duy nhất trong worker, inpaint các vùng mẫu và trả về patch PNG."""
+    import cv2
+    import numpy as np
+
+    source, index, ocr_dpi, templates = job
+    cv2.setNumThreads(1)
+    dilate_k = max(3, round(ocr_dpi / 45) | 1)
+    kernel = np.ones((dilate_k, dilate_k), np.uint8)
+    overlays: list[tuple[tuple[float, float, float, float], bytes, bytes]] = []
+
+    with pymupdf.open(source) as document:
+        page = document[index]
+        pw, ph = page.rect.width, page.rect.height
+        pix = page.get_pixmap(
+            dpi=ocr_dpi, colorspace=pymupdf.csRGB, alpha=False, annots=False
+        )
+        full_img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+        img_h, img_w = full_img.shape[:2]
+
+    for tmpl in templates:
+        nx0, ny0, nx1, ny1 = tmpl["norm_rect"]
+        x0 = max(0, int(np.floor(nx0 * img_w)))
+        y0 = max(0, int(np.floor(ny0 * img_h)))
+        x1 = min(img_w, int(np.ceil(nx1 * img_w)))
+        y1 = min(img_h, int(np.ceil(ny1 * img_h)))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        patch = full_img[y0:y1, x0:x1].copy()
+        stroke_mask = cv2.resize(
+            tmpl["stroke_mask"],
+            (x1 - x0, y1 - y0),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        stroke_mask = cv2.dilate(stroke_mask, kernel)
+        if tmpl["region"] == "body":
+            patch_gray = patch.mean(axis=2)
+            stroke_mask[patch_gray < 175] = 0
+        if not stroke_mask.any():
+            continue
+        cleaned = cv2.inpaint(patch, stroke_mask * 255, 3, cv2.INPAINT_TELEA)
+        overlay = pymupdf.Pixmap(
+            pymupdf.csRGB, x1 - x0, y1 - y0, cleaned.tobytes(), False
+        )
+        alpha = pymupdf.Pixmap(
+            pymupdf.csGRAY,
+            x1 - x0,
+            y1 - y0,
+            (stroke_mask * 255).astype(np.uint8).tobytes(),
+            False,
+        )
+        clip_rect = (
+            x0 / img_w * pw,
+            y0 / img_h * ph,
+            x1 / img_w * pw,
+            y1 / img_h * ph,
+        )
+        overlays.append((clip_rect, overlay.tobytes("png"), alpha.tobytes("png")))
+    return index, overlays
+
+
+def clean_scan_pdf_with_templates(
+    source: Path,
+    destination: Path,
+    config: Config,
+    scan_indexes: list[int],
+    templates: list[dict[str, Any]],
+) -> int:
+    """Tẩy watermark ảnh lặp lại song song bằng inpainting đúng nét chữ (nhanh, không nhúng OCR)."""
+    from contextlib import nullcontext
+
+    workers = min(config.workers, max(1, len(scan_indexes)))
+    jobs = [(source, index, config.ocr_dpi, templates) for index in scan_indexes]
+    total_removed = 0
+    total_pages = len(scan_indexes)
+
+    with (
+        ProcessPoolExecutor(max_workers=workers) if workers > 1 else nullcontext(None)
+    ) as pool:
+        results = (
+            pool.map(_inpaint_scan_page_job, jobs)
+            if pool
+            else map(_inpaint_scan_page_job, jobs)
+        )
+        with pymupdf.open(source) as document:
+            for pos, (index, overlays) in enumerate(results, 1):
+                page = document[index]
+                for clip_tuple, overlay_png, alpha_png in overlays:
+                    page.insert_image(
+                        pymupdf.Rect(*clip_tuple),
+                        stream=overlay_png,
+                        mask=alpha_png,
+                        keep_proportion=False,
+                    )
+                    total_removed += 1
+                if pos == total_pages or pos % 50 == 0:
+                    print(
+                        f"  [INPAINT] Đã xử lý {pos}/{total_pages} trang ({workers} worker)",
+                        flush=True,
+                    )
+            document.save(destination, garbage=4, deflate=True)
+    return total_removed
+
+
 def process_scan_pdf(
     source: Path, destination: Path, config: Config, indexes: list[int], scratch: Path
 ) -> dict[str, Any]:
@@ -1606,7 +1942,17 @@ def process_pdf(original: Path, config: Config) -> FileResult:
             )
         else:
             removed = 0
-            shutil.copy2(unlocked, cleaned)
+            qpdf_blocks, qpdf_links, qpdf_meta = strip_quickpdf_watermark_overlays(
+                unlocked, cleaned, config.fuzzy_threshold
+            )
+            if qpdf_blocks or qpdf_links or qpdf_meta:
+                removed += qpdf_blocks
+                print(
+                    f"  [QUICKPDF] Đã dọn {qpdf_blocks} khối overlay, "
+                    f"{qpdf_links} link, {qpdf_meta} metadata"
+                )
+            else:
+                shutil.copy2(unlocked, cleaned)
 
         if recoverable_pages:
             recovered_pdf = scratch / "recovered.pdf"
@@ -1628,8 +1974,46 @@ def process_pdf(original: Path, config: Config) -> FileResult:
             bool(matches and config.remove_text_watermarks),
             expected_inventory,
         )
+
+        # Kiểm tra lại các trang scan sau khi đã gỡ lớp text watermark (trường hợp có cả 2 lớp).
+        post_scan_indexes = scan_indexes
+        if matches and config.remove_text_watermarks and config.remove_image_watermarks:
+            with pymupdf.open(cleaned) as post_doc:
+                post_scan_indexes = [
+                    idx
+                    for idx in scan_page_indexes(post_doc)
+                    if idx not in recoverable_set
+                ]
+
+        template_cleaned = False
+        if (
+            len(post_scan_indexes) >= 3
+            and config.remove_image_watermarks
+            and config.expected_watermarks is None
+        ):
+            print(
+                f"  [TEMPLATE] Đang dò mẫu watermark lặp lại trên {len(post_scan_indexes)} trang scan..."
+            )
+            templates = _discover_repeating_image_watermarks(
+                cleaned, post_scan_indexes, config
+            )
+            if templates:
+                for tmpl in templates:
+                    print(
+                        f"  [TEMPLATE] {tmpl['region']}: {tmpl['text']!r} ({tmpl['score']:.1f}%)"
+                    )
+                inpaint_output = scratch / "inpaint.pdf"
+                inpainted = clean_scan_pdf_with_templates(
+                    cleaned, inpaint_output, config, post_scan_indexes, templates
+                )
+                validate_pdf(inpaint_output, expected_pages, config.fuzzy_threshold, False)
+                cleaned = inpaint_output
+                removed += inpainted
+                template_cleaned = True
+                needs_ocr = False
+
         scan_report = None
-        if needs_ocr:
+        if needs_ocr and not template_cleaned:
             ocr_output = scratch / "ocr.pdf"
             scan_report = process_scan_pdf(
                 cleaned, ocr_output, config, scan_indexes, scratch

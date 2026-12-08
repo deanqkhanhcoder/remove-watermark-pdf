@@ -516,6 +516,58 @@ class ScanWatermarkTests(unittest.TestCase):
                         for low, _high in rendered.crop(box).getextrema():
                             self.assertGreaterEqual(low, 249)
 
+    def test_strip_quickpdf_watermark_overlays_removes_box_links_and_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "qpdf_overlay.pdf"
+            dest = Path(directory) / "qpdf_cleaned.pdf"
+            with pikepdf.new() as pdf:
+                page = pdf.add_blank_page(page_size=(600, 842))
+                page["/Resources"] = pikepdf.Dictionary(
+                    ExtGState=pikepdf.Dictionary(
+                        {
+                            "/QuickPDFGS1234": pikepdf.Dictionary(
+                                Type=pikepdf.Name("/ExtGState"), CA=0.5, ca=0.5
+                            )
+                        }
+                    ),
+                    Font=pikepdf.Dictionary(
+                        {"/QuickPDFF1234": pikepdf.Dictionary(Type=pikepdf.Name("/Font"))}
+                    ),
+                )
+                page.Contents = pdf.make_stream(
+                    b"q\n/QuickPDFGS1234 gs\n1 1 1 rg\n250 822 m 250 838 l 850 838 l 850 822 l h f\n"
+                    b"q\n/QuickPDFF1234 12 Tf\nBT\n() Tj\nET\nQ\nQ\n"
+                )
+                page["/Annots"] = pikepdf.Array(
+                    [
+                        pikepdf.Dictionary(
+                            Subtype=pikepdf.Name("/Link"),
+                            Rect=pikepdf.Array([249, 821, 851, 839]),
+                            A=pikepdf.Dictionary(
+                                S=pikepdf.Name("/URI"),
+                                URI=pikepdf.String("https://TaiLieuOnThi.Net"),
+                            ),
+                        )
+                    ]
+                )
+                pdf.docinfo["/Author"] = "https://tailieuonthi.net"
+                pdf.docinfo["/Subject"] = "Tài Liệu Ôn Thi Group"
+                pdf.save(source)
+
+            blocks, links, meta = tool.strip_quickpdf_watermark_overlays(
+                source, dest, 90.0
+            )
+            self.assertGreaterEqual(blocks, 1)
+            self.assertEqual((links, meta), (1, 2))
+            with pikepdf.open(dest) as pdf:
+                page = pdf.pages[0]
+                self.assertEqual(page.Contents.read_bytes().strip(), b"")
+                self.assertNotIn("/Annots", page)
+                self.assertNotIn("/ExtGState", page["/Resources"])
+                self.assertNotIn("/Font", page["/Resources"])
+                self.assertNotIn("/Author", pdf.docinfo)
+                self.assertNotIn("/Subject", pdf.docinfo)
+
 
 if __name__ == "__main__":
     unittest.main()
