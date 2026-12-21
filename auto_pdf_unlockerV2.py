@@ -526,6 +526,189 @@ def strip_quickpdf_watermark_overlays(
     return blocks_removed, links_removed, meta_removed
 
 
+def _parse_tounicode_cmap(data: bytes) -> dict[bytes, str]:
+    """Đọc /ToUnicode CMap (bfchar + bfrange dạng đơn và mảng)."""
+    text = data.decode("latin1", errors="replace")
+    cmap: dict[bytes, str] = {}
+    for block in re.finditer(r"beginbfchar\s*(.*?)\s*endbfchar", text, re.S):
+        for src, dst in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block.group(1)
+        ):
+            cmap[bytes.fromhex(src)] = bytes.fromhex(dst).decode(
+                "utf-16-be", errors="replace"
+            )
+    for block in re.finditer(r"beginbfrange\s*(.*?)\s*endbfrange", text, re.S):
+        for match in re.finditer(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:\[(.*?)\]|<([0-9A-Fa-f]+)>)",
+            block.group(1),
+            re.S,
+        ):
+            start_hex, end_hex, array_body, dst_hex = match.groups()
+            width = len(start_hex) // 2
+            start = int(start_hex, 16)
+            end = int(end_hex, 16)
+            if array_body is not None:
+                items = re.findall(r"<([0-9A-Fa-f]+)>", array_body)
+                for offset, item in enumerate(items):
+                    if start + offset > end:
+                        break
+                    cmap[(start + offset).to_bytes(width, "big")] = bytes.fromhex(
+                        item
+                    ).decode("utf-16-be", errors="replace")
+            elif dst_hex is not None:
+                dst_start = int(dst_hex, 16)
+                for code in range(start, end + 1):
+                    cmap[code.to_bytes(width, "big")] = chr(dst_start + (code - start))
+    return cmap
+
+
+def _page_tounicode_cmaps(page: Any) -> dict[str, dict[bytes, str]]:
+    resources = page.get("/Resources")
+    if not isinstance(resources, pikepdf.Dictionary):
+        return {}
+    fonts = resources.get("/Font")
+    if not isinstance(fonts, pikepdf.Dictionary):
+        return {}
+    cmaps: dict[str, dict[bytes, str]] = {}
+    for key, font in fonts.items():
+        if isinstance(font, pikepdf.Dictionary) and "/ToUnicode" in font:
+            stream = font["/ToUnicode"]
+            if isinstance(stream, pikepdf.Stream):
+                cmaps[str(key)] = _parse_tounicode_cmap(stream.read_bytes())
+    return cmaps
+
+
+def _decode_shown_text(instruction: Any, cmap: dict[bytes, str] | None) -> str:
+    operator = str(instruction.operator)
+    operands = list(instruction.operands)
+    if operator == "TJ" and operands:
+        raw_parts = [
+            bytes(item)
+            for item in operands[0]
+            if isinstance(item, pikepdf.Object)
+            and item._type_code == pikepdf.ObjectType.string
+        ]
+    elif operator in {"Tj", "'", '"'} and operands:
+        raw_parts = [bytes(operands[-1])]
+    else:
+        return ""
+    if not cmap:
+        return "".join(part.decode("latin1", errors="replace") for part in raw_parts)
+    key_len = max((len(k) for k in cmap), default=2)
+    out: list[str] = []
+    for part in raw_parts:
+        for i in range(0, len(part), key_len):
+            out.append(cmap.get(part[i : i + key_len], ""))
+    return "".join(out)
+
+
+def _blank_watermark_run_segments(
+    instructions: list[Any], page: Any, threshold: float, gap_limit: float = 40.0
+) -> int:
+    """Blank nhiều BT..ET rời nhau (Word/CID font) khi cả segment cùng baseline chỉ là watermark."""
+    cmaps = _page_tounicode_cmaps(page)
+    runs: list[dict[str, Any]] = []
+    font: str | None = None
+    in_bt = False
+    tm: tuple[float, float] | None = None
+    show_indexes: list[int] = []
+    chunks: list[str] = []
+    font_size = 12.0
+
+    for index, instruction in enumerate(instructions):
+        if not isinstance(instruction, pikepdf.ContentStreamInstruction):
+            continue
+        operator = str(instruction.operator)
+        operands = list(instruction.operands)
+        if operator == "BT":
+            in_bt = True
+            tm = None
+            show_indexes = []
+            chunks = []
+        elif in_bt:
+            if operator == "Tf" and operands:
+                font = str(operands[0])
+                if len(operands) > 1:
+                    try:
+                        font_size = abs(float(operands[1]))
+                    except (TypeError, ValueError):
+                        pass
+            elif operator == "Tm" and len(operands) == 6:
+                try:
+                    tm = (float(operands[4]), float(operands[5]))
+                except (TypeError, ValueError):
+                    pass
+            elif operator in {"Tj", "TJ", "'", '"'}:
+                show_indexes.append(index)
+                chunks.append(_decode_shown_text(instruction, cmaps.get(font or "")))
+            elif operator == "ET":
+                in_bt = False
+                if tm is not None and show_indexes:
+                    runs.append(
+                        {
+                            "x": tm[0],
+                            "y": tm[1],
+                            "text": "".join(chunks),
+                            "show_indexes": show_indexes,
+                            "font_size": font_size,
+                        }
+                    )
+
+    if not runs:
+        return 0
+
+    # Gom theo baseline y (sai số <= 1pt)
+    runs.sort(key=lambda r: (r["y"], r["x"]))
+    baselines: list[list[dict[str, Any]]] = []
+    for run in runs:
+        if baselines and abs(run["y"] - baselines[-1][0]["y"]) <= 1.0:
+            baselines[-1].append(run)
+        else:
+            baselines.append([run])
+
+    removed = 0
+    for line in baselines:
+        line.sort(key=lambda r: r["x"])
+        segments: list[list[dict[str, Any]]] = []
+        prev_right: float | None = None
+        for run in line:
+            text = run["text"]
+            if not text.strip():
+                if segments:
+                    segments[-1].append(run)
+                continue
+            approx_width = max(len(text), 1) * run["font_size"] * 0.55
+            if (
+                not segments
+                or prev_right is None
+                or (run["x"] - prev_right) > gap_limit
+            ):
+                segments.append([run])
+            else:
+                segments[-1].append(run)
+            prev_right = max(prev_right or run["x"], run["x"] + approx_width)
+
+        for segment in segments:
+            combined = "".join(r["text"] for r in segment)
+            if not combined.strip():
+                continue
+            count = _watermark_only_count(combined, threshold)
+            if count:
+                first_non_ws = next(
+                    i for i, r in enumerate(segment) if r["text"].strip()
+                )
+                last_non_ws = max(
+                    i for i, r in enumerate(segment) if r["text"].strip()
+                )
+                for run in segment[first_non_ws : last_non_ws + 1]:
+                    for show_index in run["show_indexes"]:
+                        instructions[show_index] = _blank_text_show(
+                            instructions[show_index]
+                        )
+                removed += count
+    return removed
+
+
 def remove_text_watermark_commands(
     source: Path, destination: Path, threshold: float
 ) -> int:
@@ -539,6 +722,7 @@ def remove_text_watermark_commands(
             )
             removed += qpdf_removed
             removed += _blank_watermark_text_objects(instructions, threshold)
+            removed += _blank_watermark_run_segments(instructions, page, threshold)
             page.Contents = pdf.make_stream(
                 pikepdf.unparse_content_stream(instructions)
             )
